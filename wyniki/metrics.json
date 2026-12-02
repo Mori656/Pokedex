@@ -1,0 +1,12 @@
+{
+  "checkpoint": "model_nowy.pt",
+  "epoka_checkpointu": 24,
+  "liczba_testowych": 4008,
+  "liczba_klas": 149,
+  "test_loss": 0.961915185827457,
+  "top1": 78.26846307385229,
+  "top5": 91.11776447105788,
+  "macro_f1": 0.7809998991227809,
+  "smoke_test": false,
+  "zapisano": "2026-11-26T15:33:39"
+}

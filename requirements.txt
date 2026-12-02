@@ -1,0 +1,14 @@
+# PyTorch z obsługą CUDA instaluj najpierw osobno (README.md, sekcja Instalacja):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# Zwykły PyPI na Windowsie ma tylko wersję bez GPU.
+torch>=2.7.0
+torchvision>=0.22.0
+numpy>=1.24.0
+Pillow>=9.0.0
+scikit-learn>=1.2.0
+matplotlib>=3.7.0
+pandas>=2.0.0
+streamlit>=1.30.0
+altair>=5.0.0
+nvidia-ml-py>=12.535.133
+kagglehub>=0.2.0
