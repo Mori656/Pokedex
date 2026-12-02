@@ -1,0 +1,6 @@
+﻿Problem,Liczba,Sposob_weryfikacji,Decyzja
+Uszkodzone pliki (nie da się odczytać),0,Image.verify() i ponowne otwarcie każdego pliku,Brak - nic do usunięcia
+Duplikaty identyczne (SHA-256),67,Hash SHA-256 zawartości pliku,Usuwane przed podziałem train/val/test (train_pokemon.py)
+Prawie-duplikaty test ↔ train (dHash),419,"Odcisk dHash 256 bitów (po przycięciu białych marginesów), odległość Hamminga ≤ 14",Do ręcznego przejrzenia (podejrzane_duplikaty.csv) - nie usuwamy automatycznie
+"Obrazy nie-RGB (przezroczystość, paleta, odcienie szarości)",5641,Tryb obrazu PIL (mode),"Konwersja do RGB, przezroczystość wklejana na białe tło (preprocessing.py)"
+Bardzo małe obrazy (krótszy bok < 64 px),24,Wymiary obrazu,Zostają - letterbox powiększa je do 224×224; mogą być rozmyte

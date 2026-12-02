@@ -1,7 +1,7 @@
 # Instrukcja wdrożenia i realizacji wymagań projektu (Etap 4 / Pkt 5)
 **Projekt:** Klasyfikacja 149 klas Pokémonów z użyciem ResNet-18 od podstaw  
 **Przedmiot:** Sieci neuronowe i uczenie głębokie – Akademia Tarnowska (Dr inż. Marcin Skobel, 2026)  
-**Autor:** Marcel Nosek  
+**Autorzy:** Marcel Nosek, Konrad Jasiński  
 
 ---
 
@@ -43,11 +43,20 @@ Poniższa tabela przedstawia, jak przygotowane pliki realizują wymagane rezulta
 | Wymagany element (Pkt 5) | Realizacja w projekcie |
 | :--- | :--- |
 | **(1) Skrypt lub notebook** | `train_pokemon.py` – kompletny, samodzielny skrypt PyTorch realizujący pełen potok od surowych folderów po ewaluację testową. |
-| **(2) Plik requirements.txt** | `requirements.txt` ze spisem bibliotek: `torch`, `torchvision`, `numpy`, `Pillow`, `scikit-learn`, `matplotlib`. |
+| **(2) Plik requirements.txt** | `requirements.txt` ze spisem bibliotek: `torch`, `torchvision`, `numpy`, `Pillow`, `scikit-learn`, `matplotlib`, `pandas`, `streamlit`, `altair`, `nvidia-ml-py`, `kagglehub` (instalacja PyTorcha z CUDA opisana w README). |
 | **(3) Opis danych i podziału** | 26 786 obrazów, 149 klas, podział Stratified Holdout 70% / 15% / 15% z deduplikacją 67 duplikatów SHA-256 (plik `split_indices.json`). |
 | **(4) Model i uzasadnienie strategii** | Własna implementacja ResNet-18 z blokami `BasicBlock` i losową inicjalizacją Kaiming He (patrz sekcja 3 poniżej). |
 | **(5) Konfiguracja i checkpoint** | AdamW (`lr=3e-4`, `weight_decay=1e-4`), `CosineAnnealingLR`, Early Stopping (patience=5), zapis `best_model.pt`. |
-| **(6) Raport, wykresy i metryki** | Liczba parametrów: **11 252 949**, wykresy strat i dokładności w `wykresy_treningu.png`, metryki: Top-1 Acc, Top-5 Acc, Macro F1. |
+| **(6) Raport, wykresy i metryki** | Liczba parametrów: **11 252 949**, wykresy strat i dokładności w `wykresy_treningu.png`, metryki: Top-1 Acc, Top-5 Acc, Macro F1, wyniki per klasa i macierz pomyłek w `wyniki/`. |
+
+## 2a. Elementy z kolejnych zajęć
+
+| Temat zajęć | Realizacja w projekcie |
+| :--- | :--- |
+| **EDA i jakość danych** | `eda_pokemon.py`: tabela jakości (`jakosc_danych.csv`), lista problematycznych plików, udział % klas, podział train/val/test na klasę, prawie-duplikaty test ↔ train (dHash). |
+| **Ewaluacja modelu** | Macro F1, Top-5, raport per klasa, macierz pomyłek, analiza par pomyłek, galeria błędów, próg pewności dobrany na walidacji (nie na teście). |
+| **XAI** | Grad-CAM (`layer4[-1]`) dla wgranego zdjęcia i dowolnej klasy z top 5; t-SNE embeddingów z przedostatniej warstwy; kandydaci na błędne etykiety. |
+| **Interfejs i wdrożenie** | Dashboard Streamlit (`dashboard.py`): wgranie zdjęcia, podgląd wejścia modelu, top 5, czas predykcji, komunikaty o uszkodzonych plikach. |
 
 ---
 

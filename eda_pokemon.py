@@ -33,6 +33,7 @@ Wykresy i tabela CSV zostaną zapisane w folderze './wykresy_eda/'.
 import sys
 import os
 import csv
+import json
 import hashlib
 import warnings
 from pathlib import Path
@@ -40,9 +41,9 @@ from collections import Counter
 
 import numpy as np
 import matplotlib.pyplot as plt
-from PIL import Image
+from PIL import Image, ImageChops
 
-from preprocessing import letterbox_image
+from preprocessing import BG_COLOR, letterbox_image
 
 try:
     from sklearn.decomposition import PCA
@@ -68,6 +69,12 @@ EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MAX_TSNE_PER_CLASS = 6     # Maksymalna liczba próbek z jednej klasy do szybkiego t-SNE
 MAX_TSNE_SAMPLES = 900     # Łączny limit próbek do t-SNE (by nie obciążać pamięci RAM)
 
+# Podział zapisany przez train_pokemon.py - jeśli istnieje, EDA opisuje też train/val/test.
+SPLIT_FILE = Path("split_indices.json")
+# Prawie-duplikaty: dHash 16x16 = 256 bitów, próg odległości Hamminga (0 = identyczny odcisk).
+DHASH_SIZE = 16
+NEAR_DUP_MAX_DISTANCE = 14
+
 
 # ==============================================================================
 # 2. FUNKCJE POMOCNICZE: DESKRYPTORY
@@ -87,6 +94,129 @@ def extract_color_features(image, bins=8):
         hist = hist.astype(np.float32)
         features.extend(hist / max(hist.sum(), 1))
     return np.asarray(features, dtype=np.float32)
+
+
+def dhash(image, size=DHASH_SIZE):
+    """
+    Percepcyjny odcisk obrazu (difference hash, size*size bitów, zapisany jako size*size/64 liczb uint64).
+    W przeciwieństwie do SHA-256 jest taki sam dla kopii o innej rozdzielczości lub kompresji.
+    Białe marginesy są najpierw przycinane - inaczej małe postacie na białym tle dawałyby
+    prawie identyczne odciski niezależnie od tego, co przedstawiają.
+    """
+    rgb = letterbox_image(image)
+    bbox = ImageChops.difference(rgb, Image.new("RGB", rgb.size, BG_COLOR)).getbbox()
+    if bbox:
+        rgb = rgb.crop(bbox)
+    gray = rgb.convert("L").resize((size + 1, size), Image.Resampling.BILINEAR)
+    px = np.asarray(gray, dtype=np.int16)
+    bits = (px[:, 1:] > px[:, :-1]).flatten()
+    return tuple(np.frombuffer(np.packbits(bits).tobytes(), dtype=">u8").astype(np.uint64))
+
+
+def find_near_duplicates(test_items, train_items, max_distance=NEAR_DUP_MAX_DISTANCE, chunk=64):
+    """
+    Dla każdego obrazu testowego szuka najbliższego obrazu treningowego po dHash.
+    test_items / train_items: listy (ścieżka, klasa, hash). Zwraca pary o odległości <= max_distance.
+    """
+    if not test_items or not train_items:
+        return []
+    train_h = np.array([h for _, _, h in train_items], dtype=np.uint64)          # [N_train, słowa]
+    pairs = []
+    for start in range(0, len(test_items), chunk):
+        block = test_items[start:start + chunk]
+        test_h = np.array([h for _, _, h in block], dtype=np.uint64)             # [chunk, słowa]
+        dist = np.bitwise_count(np.bitwise_xor(test_h[:, None, :], train_h[None, :, :])).sum(axis=2)
+        nearest = dist.argmin(axis=1)
+        for row, j in enumerate(nearest):
+            d = int(dist[row, j])
+            if d <= max_distance:
+                t_path, t_cls, _ = block[row]
+                r_path, r_cls, _ = train_items[j]
+                pairs.append((t_path, t_cls, r_path, r_cls, d))
+    return pairs
+
+
+def relative_path(path):
+    """Ścieżka w postaci Klasa/plik - bez lokalnych folderów (i nazwy użytkownika)."""
+    p = Path(path)
+    return f"{p.parent.name}/{p.name}"
+
+
+def analyze_split(class_dirs, perceptual_hashes):
+    """
+    Jeśli istnieje split_indices.json: zapisuje liczebność klas w train/val/test
+    (podzial_klas.csv) i szuka prawie-duplikatów pomiędzy zbiorem testowym a treningowym.
+    Zwraca (liczności podziału albo None, lista par albo None).
+    """
+    if not SPLIT_FILE.exists():
+        print(f"--> Brak {SPLIT_FILE} - pomijam analizę podziału (powstaje przy pierwszym treningu).")
+        return None, None
+
+    split = json.loads(SPLIT_FILE.read_text(encoding="utf-8"))
+    class_names = split.get("classes") or [d.name for d in class_dirs]
+    rows = {name: {"Train": 0, "Val": 0, "Test": 0} for name in class_names}
+    items = {"train": [], "test": []}
+    for part, column in (("train", "Train"), ("val", "Val"), ("test", "Test")):
+        for path, label in split[part]:
+            rows[class_names[label]][column] += 1
+            if part in items:
+                h = perceptual_hashes.get(str(Path(path).resolve()))
+                if h is not None:
+                    items[part].append((path, label, h))
+
+    with open(OUTPUT_DIR / "podzial_klas.csv", mode="w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Pokemon", "Train", "Val", "Test"])
+        for name in class_names:
+            writer.writerow([name, rows[name]["Train"], rows[name]["Val"], rows[name]["Test"]])
+
+    if not items["train"] or not items["test"]:
+        print("--> Ścieżki w split_indices.json nie pasują do analizowanego folderu - pomijam prawie-duplikaty.")
+        return rows, None
+
+    print("--> Szukanie prawie-duplikatów między zbiorem testowym a treningowym (dHash)...")
+    pairs = find_near_duplicates(items["test"], items["train"])
+    with open(OUTPUT_DIR / "podejrzane_duplikaty.csv", mode="w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Plik_testowy", "Klasa_testowa", "Plik_treningowy", "Klasa_treningowa",
+                         "Odleglosc_Hamminga", "Ta_sama_klasa"])
+        for t_path, t_cls, r_path, r_cls, d in sorted(pairs, key=lambda p: p[4]):
+            writer.writerow([relative_path(t_path), class_names[t_cls], relative_path(r_path),
+                             class_names[r_cls], d, "tak" if t_cls == r_cls else "nie"])
+
+    plot_near_duplicates(pairs, class_names)
+    return rows, pairs
+
+
+def plot_near_duplicates(pairs, class_names, per_group=4):
+    """
+    Wykres 5: przykładowe pary obraz testowy - najbliższy obraz treningowy.
+    Najpierw pary z tej samej klasy (przeciek), potem z różnych klas (możliwe błędne etykiety).
+    """
+    ordered = sorted(pairs, key=lambda p: p[4])
+    same = [p for p in ordered if p[1] == p[3]][:per_group]
+    different = [p for p in ordered if p[1] != p[3]][:per_group]
+    shown = same + different
+    if not shown:
+        return
+    fig, axes = plt.subplots(2, len(shown), figsize=(2.6 * len(shown), 5.6), dpi=150, squeeze=False)
+    for col, (t_path, t_cls, r_path, r_cls, d) in enumerate(shown):
+        for row, (path, cls, label) in enumerate(((t_path, t_cls, "TEST"), (r_path, r_cls, "TRAIN"))):
+            ax = axes[row, col]
+            try:
+                with Image.open(path) as im:
+                    ax.imshow(letterbox_image(im))
+            except OSError:
+                pass
+            kind = "ta sama klasa" if t_cls == r_cls else "INNA KLASA"
+            ax.set_title(f"{label}: {class_names[cls]}" + (f"\n{kind}, odległość {d}" if row == 0 else ""),
+                         fontsize=8, color="black" if t_cls == r_cls else "#b91c1c")
+            ax.axis("off")
+    fig.suptitle("Prawie-duplikaty: obraz testowy (góra) i najbliższy obraz treningowy (dół). "
+                 "Czerwone: różne etykiety - możliwy błąd etykiety")
+    fig.tight_layout()
+    fig.savefig(OUTPUT_DIR / "5_prawie_duplikaty.png", dpi=160)
+    plt.close(fig)
 
 
 # ==============================================================================
@@ -130,6 +260,7 @@ def main():
     sample_images = []
     features = []
     feature_labels = []
+    perceptual_hashes = {}   # pełna ścieżka -> dHash (do prawie-duplikatów train/test)
 
     for class_id, class_dir in enumerate(class_dirs):
         pokemon_name = class_dir.name
@@ -163,6 +294,8 @@ def main():
                     else:
                         seen_hashes[digest] = str(path)
 
+                    perceptual_hashes[str(path.resolve())] = dhash(im)
+
                     # Próbki do podglądu letterboxingu (po 1 z pierwszych 4 klas)
                     if len(sample_images) < 4 and tsne_count_class == 0:
                         sample_images.append((pokemon_name, im.copy()))
@@ -176,12 +309,53 @@ def main():
             except Exception as exc:
                 unreadable.append((str(path), str(exc)))
 
-    # Zapis tabeli liczebności do CSV
+    # Zapis tabeli liczebności do CSV (liczba i udział procentowy klasy)
+    total_files = max(1, sum(counts.values()))
     csv_file = OUTPUT_DIR / "liczebnosc_klas.csv"
     with open(csv_file, mode="w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(["Pokemon", "Liczba_Zdjec"])
-        writer.writerows(sorted(counts.items(), key=lambda x: x[1], reverse=True))
+        writer.writerow(["Pokemon", "Liczba_Zdjec", "Udzial_proc"])
+        for name, n in sorted(counts.items(), key=lambda x: x[1], reverse=True):
+            writer.writerow([name, n, f"{100 * n / total_files:.2f}"])
+
+    # Podział train/val/test na klasę oraz prawie-duplikaty między train a test
+    split_counts, near_dups = analyze_split(class_dirs, perceptual_hashes)
+
+    # Tabela jakości danych (problem, liczba, sposób weryfikacji, decyzja)
+    quality_rows = [
+        ("Uszkodzone pliki (nie da się odczytać)", len(unreadable),
+         "Image.verify() i ponowne otwarcie każdego pliku",
+         "Pomijane w treningu" if unreadable else "Brak - nic do usunięcia"),
+        ("Duplikaty identyczne (SHA-256)", len(duplicate_files),
+         "Hash SHA-256 zawartości pliku",
+         "Usuwane przed podziałem train/val/test (train_pokemon.py)"),
+        ("Prawie-duplikaty test ↔ train (dHash)",
+         len(near_dups) if near_dups is not None else "brak podziału",
+         f"Odcisk dHash {DHASH_SIZE * DHASH_SIZE} bitów (po przycięciu białych marginesów), "
+         f"odległość Hamminga ≤ {NEAR_DUP_MAX_DISTANCE}",
+         "Do ręcznego przejrzenia (podejrzane_duplikaty.csv) - nie usuwamy automatycznie"),
+        ("Obrazy nie-RGB (przezroczystość, paleta, odcienie szarości)", len(non_rgb),
+         "Tryb obrazu PIL (mode)",
+         "Konwersja do RGB, przezroczystość wklejana na białe tło (preprocessing.py)"),
+        (f"Bardzo małe obrazy (krótszy bok < {MIN_SIDE_FOR_OUTLIER} px)", len(small_images),
+         "Wymiary obrazu",
+         "Zostają - letterbox powiększa je do 224×224; mogą być rozmyte"),
+    ]
+    with open(OUTPUT_DIR / "jakosc_danych.csv", mode="w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Problem", "Liczba", "Sposob_weryfikacji", "Decyzja"])
+        writer.writerows(quality_rows)
+
+    # Lista konkretnych plików z problemami - pozwala odtworzyć czyszczenie
+    with open(OUTPUT_DIR / "problematyczne_pliki.csv", mode="w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Problem", "Plik", "Szczegoly"])
+        for path, err in unreadable:
+            writer.writerow(["uszkodzony", relative_path(path), err])
+        for path, original in duplicate_files:
+            writer.writerow(["duplikat SHA-256", relative_path(path), f"kopia: {relative_path(original)}"])
+        for path in small_images:
+            writer.writerow(["mały obraz", relative_path(path), ""])
 
     ordered_classes = sorted(counts.items(), key=lambda item: item[1], reverse=True)
     vals = [n for _, n in ordered_classes]
@@ -309,6 +483,10 @@ def main():
     print(f"• Uszkodzone pliki (do kosza):{len(unreadable)}")
     print(f"• Pliki z przezroczystością:  {len(non_rgb)}")
     print(f"• Wykryte duplikaty SHA-256:  {len(duplicate_files)}")
+    print(f"• Małe obrazy (<{MIN_SIDE_FOR_OUTLIER} px):     {len(small_images)}")
+    if near_dups is not None:
+        same = sum(1 for p in near_dups if p[1] == p[3])
+        print(f"• Prawie-duplikaty test↔train: {len(near_dups)} (w tej samej klasie: {same})")
     print(f"• Zapisano wykresy w:         {OUTPUT_DIR.resolve()}/")
     print(f"• Zapisano plik CSV:          {csv_file.resolve()}")
     print("="*70)

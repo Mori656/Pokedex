@@ -22,8 +22,9 @@ Trening: 25 epok, około 44 minuty na RTX 5070 (przed dodaniem cache obrazów), 
 1. **Dane** – [Pokemon Gen 1 Image Dataset](https://www.kaggle.com/datasets/adamstanley537/pokemon-gen-1-image-dataset-27000-images) (około 27 tys. zdjęć). Duplikaty są usuwane po hashu SHA-256, a podział 70/15/15 jest stratyfikowany.
 2. **Preprocessing** – przezroczystość zamieniana na białe tło, potem *letterbox* do 224×224: zdjęcie zmniejszone z zachowaniem proporcji, bez rozciągania.
 3. **Model** – własna implementacja ResNet-18 (około 11,3 mln parametrów, inicjalizacja Kaiming He) z Dropoutem przed warstwą wyjściową.
-4. **Trening** – AdamW, CosineAnnealingLR, mieszana precyzja (AMP), early stopping, augmentacja (odbicie, obrót, jasność i kontrast) tylko na zbiorze treningowym.
-5. **Bezpieczeństwo GPU** – `gpu_guard.py` ogranicza zużycie VRAM i obciążenie karty, a przy przegrzaniu wstrzymuje albo przerywa trening.
+4. **Wyjaśnialność** – Grad-CAM na ostatnim bloku rezydualnym (`layer4`) pokazuje, które fragmenty zdjęcia wpływają na wynik; mapa t-SNE wektorów cech pokazuje, jak model grupuje Pokémony.
+5. **Trening** – AdamW, CosineAnnealingLR, mieszana precyzja (AMP), early stopping, augmentacja (odbicie, obrót, jasność i kontrast) tylko na zbiorze treningowym.
+6. **Bezpieczeństwo GPU** – `gpu_guard.py` ogranicza zużycie VRAM i obciążenie karty, a przy przegrzaniu wstrzymuje albo przerywa trening.
 
 ## Struktura
 
@@ -88,15 +89,31 @@ python train_pokemon.py --eval-only --checkpoint best_model.pt --data-dir "sciez
 streamlit run dashboard.py
 ```
 
-Przy pierwszym treningu albo ewaluacji obrazy po letterboxingu są jednorazowo zapisywane do `cache_224/` (około 4 GB). Kolejne epoki czytają już gotowe obrazy, co wielokrotnie przyspiesza wczytywanie danych. Opcja `--no-cache` wyłącza to zachowanie.
+Na komputerze bez karty NVIDIA dodaj `--allow-cpu`. Trening będzie bardzo wolny, ale sama ewaluacja (`--eval-only`) na CPU trwa kilka minut. Pozostałe opcje opisuje `python train_pokemon.py --help`.
 
-Na komputerze bez karty NVIDIA dodaj `--allow-cpu` (trening będzie bardzo wolny). Pozostałe opcje opisuje `python train_pokemon.py --help`.
+EDA najlepiej uruchomić po pierwszym treningu albo `--eval-only`: wtedy istnieje `split_indices.json` i skrypt opisuje też podział train/val/test oraz szuka prawie-duplikatów między testem a treningiem.
+
+Pierwsze otwarcie dashboardu trwa około 40 sekund (import PyTorcha). Przed prezentacją warto uruchomić go wcześniej.
+
+## Dashboard
+
+| Zakładka | Zawartość |
+|---|---|
+| Wyniki modelu | Metryki testowe, krzywe uczenia, opis zbioru i modelu |
+| Dane (EDA) | Tabela jakości danych, rozkład etykiet (liczby i %), podział train/val/test, prawie-duplikaty, wykresy EDA |
+| Analiza błędów | Najsłabsze klasy, precision/recall, macierz pomyłek, pary pomyłek, galeria błędnych zdjęć |
+| Wnętrze modelu | Interaktywna mapa t-SNE embeddingów modelu, rozkład pewności z progiem z walidacji, kandydaci na błędne etykiety |
+| Rozpoznawanie na żywo | Wgranie zdjęcia, top 5, czas predykcji i mapa Grad-CAM dla wybranej klasy |
+
+Próg pewności (poniżej którego wynik jest oznaczany jako niepewny) jest dobierany na zbiorze walidacyjnym: to najniższy próg, przy którym predykcje powyżej niego są poprawne w co najmniej 90%. Zbiór testowy służy tylko do sprawdzenia tej decyzji.
 
 ## Pliki wynikowe
 
 | Plik | Zawartość |
 |---|---|
-| `wyniki/metrics.json` | Test Loss, Top-1, Top-5, Macro F1 |
+| `wyniki/metrics.json` | Test Loss, Top-1, Top-5, Macro F1, próg pewności z walidacji |
+| `wyniki/embeddingi_testowe.csv` | Współrzędne t-SNE embeddingów modelu z pewnością predykcji |
+| `wyniki/tsne_embeddingi.png` | Mapa t-SNE: klasy i położenie błędów |
 | `wyniki/historia_treningu.json` | Metryki z każdej epoki |
 | `wyniki/raport_klas.csv` | Precision, Recall i F1 każdego Pokémona |
 | `wyniki/pomylki.csv` | Pary pomyłek, np. Raichu → Pikachu |
@@ -104,8 +121,12 @@ Na komputerze bez karty NVIDIA dodaj `--allow-cpu` (trening będzie bardzo wolny
 | `wyniki/najslabsze_klasy.png` | 20 najsłabiej rozpoznawanych Pokémonów |
 | `wykresy_treningu.png` | Krzywe straty i dokładności |
 | `wykresy_eda/` | Wykresy z analizy danych |
+| `wykresy_eda/jakosc_danych.csv` | Problemy z danymi: liczba, sposób weryfikacji, decyzja |
+| `wykresy_eda/problematyczne_pliki.csv` | Konkretne pliki: uszkodzone, duplikaty, bardzo małe |
+| `wykresy_eda/podzial_klas.csv` | Liczba zdjęć każdej klasy w train/val/test |
+| `wykresy_eda/podejrzane_duplikaty.csv` | Prawie-duplikaty test ↔ train (dHash) do ręcznego sprawdzenia |
 
-Nie są wersjonowane: dane, modele (`*.pt`), cache, `split_indices.json` i `wyniki/predykcje_testowe.csv`. Dwa ostatnie pliki zawierają lokalne ścieżki do zdjęć i powstają ponownie po uruchomieniu skryptów.
+Nie są wersjonowane: dane, modele (`*.pt`), `split_indices.json` i `wyniki/predykcje_testowe.csv`. Dwa ostatnie pliki zawierają ścieżki do zdjęć na dysku i powstają ponownie po uruchomieniu skryptów.
 
 ## Ograniczenia
 

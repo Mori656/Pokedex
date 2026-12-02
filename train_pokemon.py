@@ -12,6 +12,7 @@ Skrypt realizuje wymagania projektu (Etapy 1-4 oraz Wymagane rezultaty z pkt 5):
 5. Pętla treningowa: AdamW, CosineAnnealingLR, Early Stopping, zapis best_model.pt.
 6. Ewaluacja na zbiorze testowym: Top-1 Accuracy, Top-5 Accuracy, Macro F1.
 7. Automatyczne generowanie wykresów uczenia (wykresy_treningu.png).
+8. Próg pewności dobierany na zbiorze walidacyjnym i mapa t-SNE embeddingów modelu (zbiór testowy).
 
 Trening domyślnie wymaga karty NVIDIA (CUDA) i działa w trybie bezpiecznym
 (limit VRAM, limit obciążenia, nadzór temperatury) - szczegóły w gpu_guard.py
@@ -137,17 +138,21 @@ class ResNet18Pokemon(nn.Module):
                 nn.init.normal_(m.weight, 0, 0.01)
                 nn.init.constant_(m.bias, 0)
 
-    def forward(self, x):
+    def features(self, x):
+        """Wektor cech [B, 512] sprzed klasyfikatora - embedding używany w t-SNE."""
         x = self.maxpool(self.relu(self.bn1(self.conv1(x))))
         x = self.layer1(x)
         x = self.layer2(x)
         x = self.layer3(x)
         x = self.layer4(x)
         x = self.avgpool(x)
-        x = torch.flatten(x, 1)
-        x = self.dropout(x)
-        x = self.fc(x)
-        return x
+        return torch.flatten(x, 1)
+
+    def classify(self, feats):
+        return self.fc(self.dropout(feats))
+
+    def forward(self, x):
+        return self.classify(self.features(x))
 
 
 def run_sanity_check(device=None):
@@ -221,7 +226,9 @@ class PokemonDataset(Dataset):
             with Image.open(path) as img:
                 img_boxed = letterbox_image(img)
         except Exception as e:
-            # Fallback dla ewentualnych problemów odczytu
+            # Fallback, żeby jeden zły plik nie przerwał treningu - ale zgłaszamy go,
+            # bo pusty obraz z etykietą to błąd danych (EDA powinna go wcześniej wykryć).
+            print(f"[OSTRZEŻENIE] Nie udało się odczytać {path}: {e} - użyto pustego obrazu.")
             img_boxed = Image.new('RGB', TARGET_SIZE, BG_COLOR)
 
         if self.transform:
@@ -311,8 +318,14 @@ def scan_and_split_dataset(data_dir, split_save_path="split_indices.json", seed=
 # 4. METRYKI, PĘTLA TRENINGOWA I EWALUACJA
 # ==============================================================================
 
-def evaluate(model, loader, criterion, device, use_amp=False, guard=None):
+def evaluate(model, loader, criterion, device, use_amp=False, guard=None, extras=None):
+    """
+    Liczy stratę i metryki. Jeśli podano słownik extras, dopisuje do niego
+    'pewnosc' (maks. prawdopodobieństwo softmax) i 'embeddingi' (wektory cech [N, 512]).
+    """
     model.eval()
+    confidences = []
+    embeddings = []
     running_loss = 0.0
     all_targets = []
     all_preds = []
@@ -327,9 +340,13 @@ def evaluate(model, loader, criterion, device, use_amp=False, guard=None):
             inputs = inputs.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                outputs = model(inputs)
+                feats = model.features(inputs)
+                outputs = model.classify(feats)
             outputs = outputs.float()
             loss = criterion(outputs, targets)
+            if extras is not None:
+                confidences.extend(torch.softmax(outputs, dim=1).max(dim=1).values.cpu().numpy())
+                embeddings.append(feats.float().cpu().numpy())
 
             running_loss += loss.item() * inputs.size(0)
             total_samples += targets.size(0)
@@ -353,7 +370,106 @@ def evaluate(model, loader, criterion, device, use_amp=False, guard=None):
     top5_acc = (correct_top5 / max(1, total_samples)) * 100.0
     macro_f1 = f1_score(all_targets, all_preds, average='macro', zero_division=0)
 
+    if extras is not None:
+        extras['pewnosc'] = np.asarray(confidences, dtype=np.float32)
+        extras['embeddingi'] = np.concatenate(embeddings) if embeddings else np.zeros((0, 512), np.float32)
+
     return avg_loss, top1_acc, top5_acc, macro_f1, all_targets, all_preds
+
+
+# Docelowa dokładność dla wyników "pewnych" - próg dobieramy na walidacji, nie na teście.
+TARGET_CONFIDENT_ACCURACY = 0.90
+
+
+def choose_confidence_threshold(confidences, correct, target=TARGET_CONFIDENT_ACCURACY):
+    """
+    Najniższy próg pewności, powyżej którego dokładność na zbiorze WALIDACYJNYM
+    wynosi co najmniej target. Zwraca (próg, dokładność powyżej, odsetek objętych zdjęć).
+    """
+    confidences = np.asarray(confidences)
+    correct = np.asarray(correct, dtype=bool)
+    for t in np.arange(0.05, 1.0, 0.05):
+        mask = confidences >= t
+        if mask.sum() >= 20 and correct[mask].mean() >= target:
+            return round(float(t), 2), float(correct[mask].mean()), float(mask.mean())
+    return None, None, None
+
+
+def threshold_stats(confidences, correct, threshold):
+    """Dokładność i pokrycie dla gotowego progu - do raportu na zbiorze testowym."""
+    if threshold is None:
+        return None, None
+    mask = np.asarray(confidences) >= threshold
+    if not mask.any():
+        return None, 0.0
+    return float(np.asarray(correct, dtype=bool)[mask].mean()), float(mask.mean())
+
+
+NEAR_DUPLICATES_FILE = Path("wykresy_eda") / "podejrzane_duplikaty.csv"
+
+
+def clean_test_metrics(test_paths, targets, preds):
+    """
+    Metryki na zbiorze testowym bez zdjęć, które mają prawie-duplikat w treningu
+    (lista z eda_pokemon.py). Pokazuje, na ile przeciek danych zawyża wynik testowy.
+    """
+    if not NEAR_DUPLICATES_FILE.exists():
+        return None
+    with open(NEAR_DUPLICATES_FILE, encoding='utf-8-sig') as f:
+        leaked = {row['Plik_testowy'] for row in csv.DictReader(f)}
+    keys = [f"{Path(p).parent.name}/{Path(p).name}" for p in test_paths]
+    keep = np.array([k not in leaked for k in keys])
+    if keep.sum() == 0:
+        return None
+    targets = np.asarray(targets)[keep]
+    preds = np.asarray(preds)[keep]
+    return {
+        'liczba_testowych': int(keep.sum()),
+        'usunieto': int((~keep).sum()),
+        'top1': float((targets == preds).mean() * 100),
+        'macro_f1': float(f1_score(targets, preds, average='macro', zero_division=0)),
+    }
+
+
+def save_embedding_map(class_names, targets, preds, confidences, embeddings, seed=42):
+    """
+    t-SNE wektorów cech modelu (512 wymiarów, zbiór testowy). Zapisuje współrzędne
+    do wyniki/embeddingi_testowe.csv (dashboard rysuje z nich interaktywny wykres) i PNG.
+    """
+    from sklearn.decomposition import PCA
+    from sklearn.manifold import TSNE
+
+    if len(embeddings) < 50:
+        print("Za mało próbek do t-SNE - pomijam mapę embeddingów.")
+        return
+    print(f"t-SNE embeddingów modelu ({len(embeddings)} zdjęć testowych)...")
+    reduced = PCA(n_components=min(50, embeddings.shape[1]), random_state=seed).fit_transform(embeddings)
+    xy = TSNE(n_components=2, perplexity=30, init='pca', learning_rate='auto',
+              random_state=seed).fit_transform(reduced)
+
+    targets = np.asarray(targets)
+    preds = np.asarray(preds)
+    with open(RESULTS_DIR / 'embeddingi_testowe.csv', 'w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.writer(f)
+        writer.writerow(['x', 'y', 'Prawdziwy', 'Przewidziany', 'Pewnosc', 'Poprawnie'])
+        for (x, y), t, p, c in zip(xy, targets, preds, confidences):
+            writer.writerow([f"{x:.3f}", f"{y:.3f}", class_names[t], class_names[p], f"{c:.4f}",
+                             int(t == p)])
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+    axes[0].scatter(xy[:, 0], xy[:, 1], c=targets, cmap='nipy_spectral', s=6, alpha=0.7)
+    axes[0].set_title('t-SNE embeddingów modelu (kolor = prawdziwa klasa)')
+    ok = targets == preds
+    axes[1].scatter(xy[ok, 0], xy[ok, 1], c='#bbbbbb', s=5, alpha=0.5, label='poprawne')
+    axes[1].scatter(xy[~ok, 0], xy[~ok, 1], c='#d62728', s=9, alpha=0.8, label='błędne')
+    axes[1].set_title('Te same punkty: gdzie leżą błędy modelu')
+    axes[1].legend(loc='upper right')
+    for ax in axes:
+        ax.set_xticks([])
+        ax.set_yticks([])
+    plt.tight_layout()
+    plt.savefig(RESULTS_DIR / 'tsne_embeddingi.png', dpi=150)
+    plt.close()
 
 
 def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
@@ -509,11 +625,53 @@ def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint['model_state_dict'])
 
+    final_evaluation(model, val_loader, test_loader, criterion, device, use_amp, guard,
+                     class_names, test_paths, checkpoint_path, checkpoint.get('epoch'), smoke_test)
+
+
+def final_evaluation(model, val_loader, test_loader, criterion, device, use_amp, guard,
+                     class_names, test_paths, checkpoint_path, checkpoint_epoch, smoke_test=False):
+    """
+    1. Walidacja: dobór progu pewności (zbiór testowy nie bierze udziału w tej decyzji).
+    2. Test: metryki, raport per klasa, pomyłki, pewność predykcji i mapa t-SNE embeddingów.
+    """
+    val_extras = {}
+    _, _, _, _, val_targets, val_preds = evaluate(model, val_loader, criterion, device, use_amp, guard,
+                                                  extras=val_extras)
+    val_correct = np.asarray(val_targets) == np.asarray(val_preds)
+    threshold, val_acc_above, val_coverage = choose_confidence_threshold(val_extras['pewnosc'], val_correct)
+
+    test_extras = {}
     test_loss, test_top1, test_top5, test_f1, test_targets, test_preds = evaluate(
-        model, test_loader, criterion, device, use_amp, guard)
+        model, test_loader, criterion, device, use_amp, guard, extras=test_extras)
     print_test_results(test_loss, test_top1, test_top5, test_f1)
+
+    test_correct = np.asarray(test_targets) == np.asarray(test_preds)
+    test_acc_above, test_coverage = threshold_stats(test_extras['pewnosc'], test_correct, threshold)
+    threshold_info = {
+        'prog': threshold,
+        'kryterium': f"najniższy próg z dokładnością >= {TARGET_CONFIDENT_ACCURACY:.0%} na zbiorze walidacyjnym",
+        'val_dokladnosc_powyzej': val_acc_above,
+        'val_pokrycie': val_coverage,
+        'test_dokladnosc_powyzej': test_acc_above,
+        'test_pokrycie': test_coverage,
+    }
+    if threshold is None:
+        print(f"Próg pewności: żaden próg nie daje {TARGET_CONFIDENT_ACCURACY:.0%} dokładności na walidacji.")
+    else:
+        print(f"Próg pewności (z walidacji): {threshold:.0%} | test: dokładność powyżej progu "
+              f"{test_acc_above:.1%}, obejmuje {test_coverage:.1%} zdjęć")
+
+    clean_info = clean_test_metrics(test_paths, test_targets, test_preds)
+    if clean_info:
+        print(f"Test bez prawie-duplikatów z treningu ({clean_info['liczba_testowych']} zdjęć): "
+              f"Top-1 {clean_info['top1']:.2f}%, Macro F1 {clean_info['macro_f1']:.4f}")
+
     save_test_report(class_names, test_paths, test_targets, test_preds, test_loss, test_top1, test_top5,
-                     test_f1, checkpoint_path, checkpoint.get('epoch'), smoke_test)
+                     test_f1, checkpoint_path, checkpoint_epoch, smoke_test,
+                     confidences=test_extras['pewnosc'], threshold_info=threshold_info,
+                     clean_info=clean_info)
+    save_embedding_map(class_names, test_targets, test_preds, test_extras['pewnosc'], test_extras['embeddingi'])
 
 
 def save_training_history(history, best_epoch, duration_s, checkpoint_path, config, smoke_test):
@@ -547,18 +705,21 @@ def save_training_history(history, best_epoch, duration_s, checkpoint_path, conf
 
 
 def save_test_report(class_names, test_paths, targets, preds, test_loss, test_top1, test_top5, test_f1,
-                     checkpoint_path, checkpoint_epoch, smoke_test=False):
+                     checkpoint_path, checkpoint_epoch, smoke_test=False, confidences=None, threshold_info=None,
+                     clean_info=None):
     """Zapisuje metryki testowe, wyniki per klasa, pomyłki i wykresy błędów do folderu wyniki/."""
     RESULTS_DIR.mkdir(exist_ok=True)
     targets = np.asarray(targets)
     preds = np.asarray(preds)
     labels = list(range(len(class_names)))
+    if confidences is None:
+        confidences = np.full(len(targets), np.nan)
 
     with open(RESULTS_DIR / 'predykcje_testowe.csv', 'w', newline='', encoding='utf-8-sig') as f:
         writer = csv.writer(f)
-        writer.writerow(['Sciezka', 'Prawdziwy', 'Przewidziany'])
-        for path, t, p in zip(test_paths, targets, preds):
-            writer.writerow([path, class_names[t], class_names[p]])
+        writer.writerow(['Sciezka', 'Prawdziwy', 'Przewidziany', 'Pewnosc'])
+        for path, t, p, c in zip(test_paths, targets, preds, confidences):
+            writer.writerow([path, class_names[t], class_names[p], f"{c:.4f}"])
 
     precision, recall, f1, support = precision_recall_fscore_support(
         targets, preds, labels=labels, zero_division=0)
@@ -585,6 +746,8 @@ def save_test_report(class_names, test_paths, targets, preds, test_loss, test_to
         'top1': test_top1,
         'top5': test_top5,
         'macro_f1': test_f1,
+        'prog_pewnosci': threshold_info,
+        'test_bez_duplikatow': clean_info,
         'smoke_test': smoke_test,
         'zapisano': datetime.now().isoformat(timespec='seconds'),
     }
@@ -593,7 +756,7 @@ def save_test_report(class_names, test_paths, targets, preds, test_loss, test_to
 
     plot_error_analysis(class_names, targets, preds, f1, support)
     print(f"Zapisano wyniki testowe do: {RESULTS_DIR}/ (metrics.json, raport_klas.csv, pomylki.csv, "
-          "predykcje_testowe.csv, macierz_pomylek.png, najslabsze_klasy.png)")
+          "predykcje_testowe.csv, macierz_pomylek.png, najslabsze_klasy.png; t-SNE: embeddingi_testowe.csv)")
 
 
 def plot_error_analysis(class_names, targets, preds, f1_per_class, support, zoom_classes=15, worst_n=20):
@@ -692,7 +855,7 @@ def evaluate_checkpoint(data_dir, checkpoint_path, device, guard=None, use_amp=T
         sys.exit(1)
 
     checkpoint = torch.load(checkpoint_path, map_location=device)
-    _, _, test_data, class_names = scan_and_split_dataset(data_dir)
+    _, val_data, test_data, class_names = scan_and_split_dataset(data_dir)
 
     ckpt_classes = checkpoint.get('class_names')
     if ckpt_classes is not None and list(ckpt_classes) != list(class_names):
@@ -707,20 +870,20 @@ def evaluate_checkpoint(data_dir, checkpoint_path, device, guard=None, use_amp=T
           f"val Top-1 {checkpoint.get('val_acc', float('nan')):.2f}%)")
 
     test_paths, test_labels = zip(*test_data)
+    val_paths, val_labels = zip(*val_data)
     test_dataset = PokemonDataset(test_paths, test_labels, transform=build_eval_transform())
+    val_dataset = PokemonDataset(val_paths, val_labels, transform=build_eval_transform())
     if num_workers is None:
         num_workers = 2 if os.name != 'nt' else 0
-    test_loader = DataLoader(test_dataset, shuffle=False,
-                             **make_loader_kwargs(device, batch_size, num_workers))
-    print(f"Obrazów testowych: {len(test_dataset):,} | Urządzenie: {device} | "
-          f"AMP: {'tak' if use_amp else 'nie'}")
+    loader_kwargs = make_loader_kwargs(device, batch_size, num_workers)
+    test_loader = DataLoader(test_dataset, shuffle=False, **loader_kwargs)
+    val_loader = DataLoader(val_dataset, shuffle=False, **loader_kwargs)
+    print(f"Obrazów walidacyjnych: {len(val_dataset):,} (dobór progu) | testowych: {len(test_dataset):,} | "
+          f"Urządzenie: {device} | AMP: {'tak' if use_amp else 'nie'}")
 
     criterion = nn.CrossEntropyLoss()
-    test_loss, test_top1, test_top5, test_f1, test_targets, test_preds = evaluate(
-        model, test_loader, criterion, device, use_amp, guard)
-    print_test_results(test_loss, test_top1, test_top5, test_f1)
-    save_test_report(class_names, test_paths, test_targets, test_preds, test_loss, test_top1, test_top5,
-                     test_f1, checkpoint_path, checkpoint.get('epoch'))
+    final_evaluation(model, val_loader, test_loader, criterion, device, use_amp, guard,
+                     class_names, test_paths, checkpoint_path, checkpoint.get('epoch'))
 
 
 def plot_training_curves(history, save_path="wykresy_treningu.png"):
