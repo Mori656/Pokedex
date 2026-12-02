@@ -1,4 +1,34 @@
-/PokemonData
+# Dane (pobierane z Kaggle, ok. 2 GB)
+/PokemonData/
+PokemonData/
+
+# Wytrenowane modele (ok. 45 MB każdy)
 *.pt
+*.pth
+
+# Cache obrazów 224x224 budowany przez train_pokemon.py (ok. 4 GB)
+cache_224/
+*.tmp.npy
+
+# Pliki z pełnymi ścieżkami lokalnymi (zawierają nazwę użytkownika)
 split_indices.json
+wyniki/predykcje_testowe.csv
+
+# Python
 __pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+
+# Streamlit i dane logowania
+.streamlit/secrets.toml
+kaggle.json
+
+# IDE i system
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

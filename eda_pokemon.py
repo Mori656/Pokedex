@@ -9,6 +9,8 @@ Oczekiwana struktura folderów:
     │
     ├── eda_pokemon.py
     │
+    ├── preprocessing.py   (wspólny letterbox z train_pokemon.py)
+    │
     └── PokemonData/
         ├── Bulbasaur/
         │   ├── 001.jpg
@@ -22,7 +24,8 @@ Oczekiwana struktura folderów:
 
 Uruchomienie:
     pip install numpy matplotlib pillow scikit-learn
-    python eda_pokemon.py
+    python eda_pokemon.py                              # dane w ./PokemonData
+    python eda_pokemon.py "sciezka/do/PokemonData"     # dane w innym miejscu (np. cache kagglehub)
 
 Wykresy i tabela CSV zostaną zapisane w folderze './wykresy_eda/'.
 """
@@ -37,7 +40,10 @@ from collections import Counter
 
 import numpy as np
 import matplotlib.pyplot as plt
-from PIL import Image, ImageOps
+from PIL import Image
+
+from preprocessing import letterbox_image
+
 try:
     from sklearn.decomposition import PCA
     from sklearn.manifold import TSNE
@@ -53,10 +59,9 @@ except ImportError:
 if len(sys.argv) > 1:
     POKEMON_DATA_DIR = Path(sys.argv[1])
 else:
-    POKEMON_DATA_DIR = Path("C:\\Users\\marce\\.cache\\kagglehub\\datasets\\adamstanley537\\pokemon-gen-1-image-dataset-27000-images\\versions\\1\\PokemonData")
+    POKEMON_DATA_DIR = Path("./PokemonData")
 
 OUTPUT_DIR = Path("./wykresy_eda")
-TARGET_SIZE = (224, 224)  # Docelowy wymiar wejściowy dla ResNet-18 (szerokość, wysokość)
 MIN_SIDE_FOR_OUTLIER = 64
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -65,29 +70,17 @@ MAX_TSNE_SAMPLES = 900     # Łączny limit próbek do t-SNE (by nie obciążać
 
 
 # ==============================================================================
-# 2. FUNKCJE POMOCNICZE: LETTERBOX PADDING I DESKRYPTORY
+# 2. FUNKCJE POMOCNICZE: DESKRYPTORY
 # ==============================================================================
-def letterbox(image, size=TARGET_SIZE, fill=(0, 0, 0)):
-    """
-    Zmienia rozmiar obrazu z zachowaniem proporcji (aspect ratio)
-    i dopełnia brakujące miejsce czarnym tłem (paddingiem) do wymiaru 224x224.
-    Chroni sylwetkę Pokémona przed deformacją.
-    """
-    image = image.convert("RGB")
-    image.thumbnail(size, Image.Resampling.LANCZOS)
-    canvas = Image.new("RGB", size, fill)
-    x = (size[0] - image.width) // 2
-    y = (size[1] - image.height) // 2
-    canvas.paste(image, (x, y))
-    return canvas
-
+# Letterbox (białe tło, przezroczystość na biało, BILINEAR) pochodzi z preprocessing.py,
+# więc wykresy EDA pokazują dokładnie ten obraz, który dostaje model w treningu.
 
 def extract_color_features(image, bins=8):
     """
     Wyciąga znormalizowany histogram barw RGB ze znormalizowanego obrazu.
     Pozwala na analizę przestrzeni cech (PCA / t-SNE) bez ładowania ciężkich modeli.
     """
-    arr = np.asarray(letterbox(image).resize((64, 64)), dtype=np.uint8)
+    arr = np.asarray(letterbox_image(image).resize((64, 64)), dtype=np.uint8)
     features = []
     for channel in range(3):
         hist, _ = np.histogram(arr[:, :, channel], bins=bins, range=(0, 256))
@@ -116,7 +109,7 @@ def main():
             sys.exit(1)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    
+
     # Pobieramy podfoldery każdego z Pokémonów
     class_dirs = sorted([p for p in data_dir.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name != "wykresy_eda"])
     if not class_dirs:
@@ -172,7 +165,7 @@ def main():
 
                     # Próbki do podglądu letterboxingu (po 1 z pierwszych 4 klas)
                     if len(sample_images) < 4 and tsne_count_class == 0:
-                        sample_images.append((pokemon_name, im.copy().convert("RGB")))
+                        sample_images.append((pokemon_name, im.copy()))
 
                     # Próbki cech do wykresu t-SNE
                     if tsne_count_class < MAX_TSNE_PER_CLASS and len(features) < MAX_TSNE_SAMPLES:
@@ -248,11 +241,11 @@ def main():
         if len(sample_images) == 1:
             axes = np.asarray([axes])
         for row, (label, img) in enumerate(sample_images):
-            axes[row, 0].imshow(img)
+            axes[row, 0].imshow(img.convert("RGBA"))
             axes[row, 0].set_title(f"Oryginał z PokemonData: {label} ({img.width}×{img.height})")
             axes[row, 0].axis("off")
 
-            padded = letterbox(img, size=TARGET_SIZE)
+            padded = letterbox_image(img)
             axes[row, 1].imshow(padded)
             axes[row, 1].set_title("Po letterboxingu (Tensor: 224×224 px)")
             axes[row, 1].axis("off")
@@ -296,7 +289,7 @@ def main():
             # Gdy brak sklearn lub za mało próbek: drugi rzut na wariancję barw
             axes[1].scatter(X[:, 0], X[:, 8], c=y, cmap=cmap, s=22, alpha=0.75)
             axes[1].set(title="Korelacja barw (Kanał Czerwony vs Zielony)", xlabel="Intensywność czerwieni", ylabel="Intensywność zieleni")
-        
+
         axes[1].grid(True, linestyle="--", alpha=0.3)
         fig.tight_layout()
         fig.savefig(OUTPUT_DIR / "4_pca_tsne_przestrzen_cech.png", dpi=160)

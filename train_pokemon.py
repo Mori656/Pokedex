@@ -33,10 +33,12 @@ Tryby uruchomienia:
 
 import os
 import sys
+import csv
 import json
 import time
 import hashlib
 import argparse
+from datetime import datetime
 from pathlib import Path
 from collections import Counter
 
@@ -49,9 +51,10 @@ import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 from sklearn.model_selection import StratifiedShuffleSplit
-from sklearn.metrics import f1_score, classification_report
+from sklearn.metrics import f1_score, precision_recall_fscore_support, confusion_matrix
 
 from gpu_guard import GPUGuard, GPUSafetyError, NO_CUDA_MESSAGE, add_gpu_safety_args, config_from_args
+from preprocessing import BG_COLOR, TARGET_SIZE, letterbox_image
 
 
 # ==============================================================================
@@ -192,30 +195,13 @@ def run_sanity_check(device=None):
 # ==============================================================================
 # 2. PRZETWARZANIE DANYCH, LETTERBOXING I DATASET
 # ==============================================================================
+# letterbox_image pochodzi z preprocessing.py - ten sam kod używa EDA i dashboard.
 
-def letterbox_image(img, target_size=(224, 224), bg_color=(255, 255, 255)):
-    """
-    Obsługuje kanał alfa (wklejenie na białe tło) oraz wykonuje
-    proporcjonalny letterboxing do wymiarów 224x224 bez deformacji sylwetki.
-    """
-    if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
-        img = img.convert('RGBA')
-        bg = Image.new('RGBA', img.size, (*bg_color, 255))
-        img = Image.alpha_composite(bg, img).convert('RGB')
-    else:
-        img = img.convert('RGB')
+NORM_MEAN = [0.485, 0.456, 0.406]
+NORM_STD = [0.229, 0.224, 0.225]
 
-    w, h = img.size
-    scale = min(target_size[0] / w, target_size[1] / h)
-    new_w = max(1, int(w * scale))
-    new_h = max(1, int(h * scale))
-
-    resized = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
-    canvas = Image.new('RGB', target_size, bg_color)
-    pad_x = (target_size[0] - new_w) // 2
-    pad_y = (target_size[1] - new_h) // 2
-    canvas.paste(resized, (pad_x, pad_y))
-    return canvas
+# Pliki z wynikami czytane przez dashboard.py
+RESULTS_DIR = Path("wyniki")
 
 
 class PokemonDataset(Dataset):
@@ -233,10 +219,10 @@ class PokemonDataset(Dataset):
 
         try:
             with Image.open(path) as img:
-                img_boxed = letterbox_image(img, target_size=(224, 224))
+                img_boxed = letterbox_image(img)
         except Exception as e:
             # Fallback dla ewentualnych problemów odczytu
-            img_boxed = Image.new('RGB', (224, 224), (255, 255, 255))
+            img_boxed = Image.new('RGB', TARGET_SIZE, BG_COLOR)
 
         if self.transform:
             tensor = self.transform(img_boxed)
@@ -393,16 +379,13 @@ def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
     # 2. Definicja transformacji (Augmentacja TYLKO na zbiorze treningowym)
     train_transform = transforms.Compose([
         transforms.RandomHorizontalFlip(p=0.5),
-        transforms.RandomRotation(degrees=10),
+        # Rogi odsłonięte przy obrocie wypełniamy tym samym białym tłem co letterbox.
+        transforms.RandomRotation(degrees=10, fill=BG_COLOR),
         transforms.ColorJitter(brightness=0.15, contrast=0.15),
         transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        transforms.Normalize(mean=NORM_MEAN, std=NORM_STD)
     ])
-
-    eval_transform = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-    ])
+    eval_transform = build_eval_transform()
 
     train_dataset = PokemonDataset(train_paths, train_labels, transform=train_transform)
     val_dataset = PokemonDataset(val_paths, val_labels, transform=eval_transform)
@@ -410,8 +393,7 @@ def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
 
     if num_workers is None:
         num_workers = 2 if os.name != 'nt' and not smoke_test else 0
-    pin_memory = device.type == 'cuda'
-    loader_kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=pin_memory)
+    loader_kwargs = make_loader_kwargs(device, batch_size, num_workers)
     train_loader = DataLoader(train_dataset, shuffle=True, **loader_kwargs)
     val_loader = DataLoader(val_dataset, shuffle=False, **loader_kwargs)
     test_loader = DataLoader(test_dataset, shuffle=False, **loader_kwargs)
@@ -423,8 +405,9 @@ def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
 
-    history = {'train_loss': [], 'val_loss': [], 'train_acc': [], 'val_acc': [], 'val_f1': [], 'lr': []}
+    history = {'train_loss': [], 'val_loss': [], 'train_acc': [], 'val_acc': [], 'val_top5': [], 'val_f1': [], 'lr': []}
     best_val_loss = float('inf')
+    best_epoch = None
     early_stopping_patience = 5
     patience_counter = 0
 
@@ -475,6 +458,7 @@ def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
         history['val_loss'].append(val_loss)
         history['train_acc'].append(epoch_train_acc)
         history['val_acc'].append(val_top1)
+        history['val_top5'].append(val_top5)
         history['val_f1'].append(val_f1)
         history['lr'].append(current_lr)
 
@@ -490,6 +474,7 @@ def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
         # Zapis najlepszego modelu (Early Stopping / Checkpointing)
         if val_loss < best_val_loss:
             best_val_loss = val_loss
+            best_epoch = epoch
             patience_counter = 0
             torch.save({
                 'epoch': epoch,
@@ -512,6 +497,9 @@ def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
 
     # 4. Wykresy uczenia
     plot_training_curves(history, save_path="wykresy_treningu.png")
+    save_training_history(history, best_epoch, total_duration, checkpoint_path,
+                          dict(epochs=epochs, batch_size=batch_size, lr=lr, weight_decay=weight_decay),
+                          smoke_test)
 
     # 5. Ewaluacja najlepszego modelu na zbiorze testowym
     print("\n" + "=" * 80)
@@ -521,13 +509,218 @@ def train_model(data_dir, device, guard=None, use_amp=True, num_workers=None,
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint['model_state_dict'])
 
-    test_loss, test_top1, test_top5, test_f1, _, _ = evaluate(model, test_loader, criterion, device, use_amp, guard)
+    test_loss, test_top1, test_top5, test_f1, test_targets, test_preds = evaluate(
+        model, test_loader, criterion, device, use_amp, guard)
+    print_test_results(test_loss, test_top1, test_top5, test_f1)
+    save_test_report(class_names, test_paths, test_targets, test_preds, test_loss, test_top1, test_top5,
+                     test_f1, checkpoint_path, checkpoint.get('epoch'), smoke_test)
+
+
+def save_training_history(history, best_epoch, duration_s, checkpoint_path, config, smoke_test):
+    RESULTS_DIR.mkdir(exist_ok=True)
+    epochs = [
+        {
+            'epoka': i + 1,
+            'train_loss': history['train_loss'][i],
+            'val_loss': history['val_loss'][i],
+            'train_acc': history['train_acc'][i],
+            'val_acc': history['val_acc'][i],
+            'val_top5': history['val_top5'][i],
+            'val_f1': history['val_f1'][i],
+            'lr': history['lr'][i],
+        }
+        for i in range(len(history['train_loss']))
+    ]
+    out = {
+        'checkpoint': str(checkpoint_path),
+        'najlepsza_epoka': best_epoch,
+        'czas_treningu_min': round(duration_s / 60, 2),
+        'smoke_test': smoke_test,
+        'konfiguracja': config,
+        'zapisano': datetime.now().isoformat(timespec='seconds'),
+        'epoki': epochs,
+    }
+    path = RESULTS_DIR / 'historia_treningu.json'
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+    print(f"Zapisano historię treningu do: {path}")
+
+
+def save_test_report(class_names, test_paths, targets, preds, test_loss, test_top1, test_top5, test_f1,
+                     checkpoint_path, checkpoint_epoch, smoke_test=False):
+    """Zapisuje metryki testowe, wyniki per klasa, pomyłki i wykresy błędów do folderu wyniki/."""
+    RESULTS_DIR.mkdir(exist_ok=True)
+    targets = np.asarray(targets)
+    preds = np.asarray(preds)
+    labels = list(range(len(class_names)))
+
+    with open(RESULTS_DIR / 'predykcje_testowe.csv', 'w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.writer(f)
+        writer.writerow(['Sciezka', 'Prawdziwy', 'Przewidziany'])
+        for path, t, p in zip(test_paths, targets, preds):
+            writer.writerow([path, class_names[t], class_names[p]])
+
+    precision, recall, f1, support = precision_recall_fscore_support(
+        targets, preds, labels=labels, zero_division=0)
+    with open(RESULTS_DIR / 'raport_klas.csv', 'w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.writer(f)
+        writer.writerow(['Pokemon', 'Precision', 'Recall', 'F1', 'Liczba_testowych'])
+        for i, name in enumerate(class_names):
+            writer.writerow([name, f"{precision[i]:.4f}", f"{recall[i]:.4f}", f"{f1[i]:.4f}", int(support[i])])
+
+    confusions = Counter((int(t), int(p)) for t, p in zip(targets, preds) if t != p)
+    with open(RESULTS_DIR / 'pomylki.csv', 'w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.writer(f)
+        writer.writerow(['Prawdziwy', 'Przewidziany', 'Liczba', 'Procent_klasy'])
+        for (t, p), count in confusions.most_common():
+            share = 100.0 * count / max(1, support[t])
+            writer.writerow([class_names[t], class_names[p], count, f"{share:.1f}"])
+
+    metrics = {
+        'checkpoint': str(checkpoint_path),
+        'epoka_checkpointu': checkpoint_epoch,
+        'liczba_testowych': int(len(targets)),
+        'liczba_klas': len(class_names),
+        'test_loss': test_loss,
+        'top1': test_top1,
+        'top5': test_top5,
+        'macro_f1': test_f1,
+        'smoke_test': smoke_test,
+        'zapisano': datetime.now().isoformat(timespec='seconds'),
+    }
+    with open(RESULTS_DIR / 'metrics.json', 'w', encoding='utf-8') as f:
+        json.dump(metrics, f, ensure_ascii=False, indent=2)
+
+    plot_error_analysis(class_names, targets, preds, f1, support)
+    print(f"Zapisano wyniki testowe do: {RESULTS_DIR}/ (metrics.json, raport_klas.csv, pomylki.csv, "
+          "predykcje_testowe.csv, macierz_pomylek.png, najslabsze_klasy.png)")
+
+
+def plot_error_analysis(class_names, targets, preds, f1_per_class, support, zoom_classes=15, worst_n=20):
+    """Wykresy błędów do sprawozdania: macierz pomyłek (pełna i przybliżona) oraz najsłabsze klasy."""
+    n = len(class_names)
+    cm = confusion_matrix(targets, preds, labels=list(range(n)))
+    cm_norm = cm / np.maximum(cm.sum(axis=1, keepdims=True), 1) * 100
+
+    # Klasy najczęściej biorące udział w pomyłkach (jako prawdziwe albo przewidziane).
+    off_diag = cm.copy()
+    np.fill_diagonal(off_diag, 0)
+    involvement = off_diag.sum(axis=0) + off_diag.sum(axis=1)
+    zoom = [i for i in np.argsort(-involvement)[:zoom_classes] if involvement[i] > 0]
+
+    fig, axes = plt.subplots(1, 2, figsize=(20, 9), gridspec_kw={'width_ratios': [1, 1.15]})
+    im = axes[0].imshow(cm_norm, cmap='viridis', vmin=0, vmax=100)
+    axes[0].set_title(f'Macierz pomyłek - wszystkie {n} klas (% zdjęć klasy)')
+    axes[0].set_xlabel('Klasa przewidziana (indeks)')
+    axes[0].set_ylabel('Klasa prawdziwa (indeks)')
+    fig.colorbar(im, ax=axes[0], fraction=0.046)
+
+    if zoom:
+        sub = cm_norm[np.ix_(zoom, zoom)].copy()
+        sub_counts = cm[np.ix_(zoom, zoom)]
+        np.fill_diagonal(sub, np.nan)
+        im2 = axes[1].imshow(sub, cmap='Reds', vmin=0)
+        names = [class_names[i] for i in zoom]
+        axes[1].set_xticks(range(len(zoom)), names, rotation=60, ha='right', fontsize=9)
+        axes[1].set_yticks(range(len(zoom)), names, fontsize=9)
+        for r in range(len(zoom)):
+            for c in range(len(zoom)):
+                if r != c and sub_counts[r, c] > 0:
+                    axes[1].text(c, r, int(sub_counts[r, c]), ha='center', va='center', fontsize=8)
+        axes[1].set_title(f'{len(zoom)} klas najczęściej mylonych (bez trafień, liczby = zdjęcia)')
+        axes[1].set_xlabel('Klasa przewidziana')
+        axes[1].set_ylabel('Klasa prawdziwa')
+        fig.colorbar(im2, ax=axes[1], fraction=0.046, label='% zdjęć klasy prawdziwej')
+    else:
+        axes[1].axis('off')
+        axes[1].text(0.5, 0.5, 'Brak pomyłek', ha='center', va='center', fontsize=16)
+
+    plt.tight_layout()
+    plt.savefig(RESULTS_DIR / 'macierz_pomylek.png', dpi=150)
+    plt.close()
+
+    order = [i for i in np.argsort(f1_per_class) if support[i] > 0][:worst_n]
+    fig, ax = plt.subplots(figsize=(10, max(4, 0.35 * len(order))))
+    values = [f1_per_class[i] * 100 for i in order]
+    ax.barh([class_names[i] for i in order], values, color=plt.cm.RdYlGn(np.array(values) / 100))
+    ax.invert_yaxis()
+    ax.set_xlim(0, 100)
+    ax.set_xlabel('F1 na zbiorze testowym (%)')
+    ax.set_title(f'{len(order)} najsłabiej rozpoznawanych Pokémonów')
+    ax.grid(True, axis='x', linestyle='--', alpha=0.5)
+    plt.tight_layout()
+    plt.savefig(RESULTS_DIR / 'najslabsze_klasy.png', dpi=150)
+    plt.close()
+
+
+def build_eval_transform():
+    return transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize(mean=NORM_MEAN, std=NORM_STD)
+    ])
+
+
+def make_loader_kwargs(device, batch_size, num_workers):
+    return dict(batch_size=batch_size, num_workers=num_workers, pin_memory=device.type == 'cuda')
+
+
+def print_test_results(test_loss, test_top1, test_top5, test_f1):
     print(f"Wyniki testowe (Test Set):")
     print(f"  • Test Loss:     {test_loss:.4f}")
     print(f"  • Top-1 Accuracy: {test_top1:.2f}%")
     print(f"  • Top-5 Accuracy: {test_top5:.2f}%")
     print(f"  • Macro F1-Score: {test_f1:.4f}")
     print("=" * 80)
+
+
+def evaluate_checkpoint(data_dir, checkpoint_path, device, guard=None, use_amp=True,
+                        num_workers=None, batch_size=32):
+    """Wczytuje zapisany checkpoint i liczy metryki na zbiorze testowym z split_indices.json."""
+    use_amp = use_amp and device.type == 'cuda'
+
+    print("=" * 80)
+    print(f"EWALUACJA CHECKPOINTU NA ZBIORZE TESTOWYM: {checkpoint_path}")
+    print("=" * 80)
+
+    if not os.path.exists(checkpoint_path):
+        print(f"[BŁĄD] Nie znaleziono checkpointu: {checkpoint_path}")
+        print("Uruchom najpierw trening albo wskaż plik argumentem --checkpoint.")
+        sys.exit(1)
+    if not os.path.exists(data_dir):
+        print(f"[BŁĄD] Nie znaleziono katalogu z danymi: {data_dir}")
+        print("Wskaż właściwą ścieżkę argumentem: --data-dir /sciezka/do/PokemonData")
+        sys.exit(1)
+
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    _, _, test_data, class_names = scan_and_split_dataset(data_dir)
+
+    ckpt_classes = checkpoint.get('class_names')
+    if ckpt_classes is not None and list(ckpt_classes) != list(class_names):
+        print("[BŁĄD] Lista klas w checkpoincie różni się od klas w katalogu danych/podziale.")
+        print("Etykiety nie pasowałyby do wyjść modelu - sprawdź --data-dir i split_indices.json.")
+        sys.exit(1)
+
+    model = ResNet18Pokemon(num_classes=len(class_names), dropout_p=0.3).to(device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    print(f"Checkpoint z epoki {checkpoint.get('epoch', '?')} "
+          f"(val loss {checkpoint.get('val_loss', float('nan')):.4f}, "
+          f"val Top-1 {checkpoint.get('val_acc', float('nan')):.2f}%)")
+
+    test_paths, test_labels = zip(*test_data)
+    test_dataset = PokemonDataset(test_paths, test_labels, transform=build_eval_transform())
+    if num_workers is None:
+        num_workers = 2 if os.name != 'nt' else 0
+    test_loader = DataLoader(test_dataset, shuffle=False,
+                             **make_loader_kwargs(device, batch_size, num_workers))
+    print(f"Obrazów testowych: {len(test_dataset):,} | Urządzenie: {device} | "
+          f"AMP: {'tak' if use_amp else 'nie'}")
+
+    criterion = nn.CrossEntropyLoss()
+    test_loss, test_top1, test_top5, test_f1, test_targets, test_preds = evaluate(
+        model, test_loader, criterion, device, use_amp, guard)
+    print_test_results(test_loss, test_top1, test_top5, test_f1)
+    save_test_report(class_names, test_paths, test_targets, test_preds, test_loss, test_top1, test_top5,
+                     test_f1, checkpoint_path, checkpoint.get('epoch'))
 
 
 def plot_training_curves(history, save_path="wykresy_treningu.png"):
@@ -568,9 +761,15 @@ def run(args, device, guard):
     if args.sanity_check:
         run_sanity_check(device)
     elif args.eval_only:
-        print(f"Weryfikacja modelu na zbiorze testowym przy użyciu checkpointu: {args.checkpoint}")
-        # Tutaj wykonanie ewaluacji
-        run_sanity_check(device)
+        evaluate_checkpoint(
+            data_dir=args.data_dir,
+            checkpoint_path=args.checkpoint,
+            device=device,
+            guard=guard,
+            use_amp=not args.no_amp,
+            num_workers=args.num_workers,
+            batch_size=args.batch_size,
+        )
     else:
         if not os.path.exists(args.data_dir):
             print(f"[OSTRZEŻENIE] Nie znaleziono katalogu {args.data_dir}.")
